@@ -48,7 +48,7 @@ use libsignal_service::{
     },
     zkgroup::{
         groups::{GroupMasterKey, GroupSecretParams},
-        profiles::ProfileKey,
+        profiles::{ExpiringProfileKeyCredential, ProfileKey},
         GroupMasterKeyBytes,
     },
     AccountManager, Profile, ServiceIdExt,
@@ -630,7 +630,56 @@ impl<S: Store> Manager<S, Registered> {
         Ok(Some(avatar))
     }
 
-    async fn groups_manager(
+    /// Fetch a group membership credential on the existing session.
+    pub async fn group_credential(
+        &self,
+        aci: Aci,
+        key: ProfileKey,
+    ) -> Result<ExpiringProfileKeyCredential, Error<S::Error>> {
+        let config = self.state.service_configuration();
+        Ok(self
+            .identified_websocket(false)
+            .await?
+            .retrieve_expiring_profile_key_credential(
+                &mut rng(),
+                aci,
+                key,
+                &config.zkgroup_server_public_params,
+            )
+            .await?)
+    }
+
+    /// Send one group update and its linked-device transcript without
+    /// persisting a blank chat message or replacing the signed change.
+    pub async fn notify_group_change(
+        &self,
+        context: GroupContextV2,
+        peers: Vec<ServiceId>,
+        timestamp: u64,
+    ) -> Result<(), Error<S::Error>> {
+        let mut sender = self.new_message_sender().await?;
+        let certificate = self.sender_certificate().await?;
+        let mut recipients = Vec::new();
+        for peer in peers {
+            let access = self.unidentified_access(&peer, &certificate).await?;
+            recipients.push((peer, access, false));
+        }
+        let message = DataMessage {
+            group_v2: Some(context),
+            timestamp: Some(timestamp),
+            ..Default::default()
+        };
+        for result in sender
+            .send_message_to_group(recipients, message, timestamp, false)
+            .await
+        {
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Use the registered device’s existing Signal connections for Groups V2.
+    pub async fn groups_manager(
         &self,
     ) -> Result<GroupsManager<InMemoryCredentialsCache>, Error<S::Error>> {
         let service_configuration = self.state.service_configuration();
