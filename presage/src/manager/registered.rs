@@ -649,14 +649,31 @@ impl<S: Store> Manager<S, Registered> {
             .await?)
     }
 
-    /// Send one group update and its linked-device transcript without
-    /// persisting a blank chat message or replacing the signed change.
+    /// Refresh the cached group if needed, then notify peers and linked devices.
+    /// Peers may include invitees and removed members. Local identities are skipped.
     pub async fn notify_group_change(
         &self,
         context: GroupContextV2,
         peers: Vec<ServiceId>,
         timestamp: u64,
     ) -> Result<(), Error<S::Error>> {
+        let revision = context.revision.ok_or(Error::UnknownGroup)?;
+        let mut groups_manager = Box::pin(self.groups_manager()).await?;
+        let saved = upsert_group(
+            &self.store,
+            &mut groups_manager,
+            context.master_key(),
+            &revision,
+        )
+        .await?;
+        let (message, peers) = prepare_group_change(
+            context,
+            saved.map(|group| group.revision),
+            &self.state.data.service_ids,
+            peers,
+            timestamp,
+        )
+        .ok_or(Error::UnknownGroup)?;
         let mut sender = self.new_message_sender().await?;
         let certificate = self.sender_certificate().await?;
         let mut recipients = Vec::new();
@@ -664,11 +681,6 @@ impl<S: Store> Manager<S, Registered> {
             let access = self.unidentified_access(&peer, &certificate).await?;
             recipients.push((peer, access, false));
         }
-        let message = DataMessage {
-            group_v2: Some(context),
-            timestamp: Some(timestamp),
-            ..Default::default()
-        };
         for result in sender
             .send_message_to_group(recipients, message, timestamp, false)
             .await
@@ -1194,7 +1206,9 @@ impl<S: Store> Manager<S, Registered> {
                                             .iter()
                                             .find(|a| a.content_type() == LONG_TEXT_CONTENT_TYPE)
                                         {
-                                            if let Some(text) = fetch_long_text(&state.manager, pointer).await {
+                                            if let Some(text) =
+                                                fetch_long_text(&state.manager, pointer).await
+                                            {
                                                 data_message.body = Some(text);
                                             }
                                         }
@@ -1353,7 +1367,8 @@ impl<S: Store> Manager<S, Registered> {
         let thread = Thread::Contact(recipient);
         let mut content_body: ContentBody = message.into();
 
-        self.restore_thread_timer(&thread, &mut content_body).await?;
+        self.restore_thread_timer(&thread, &mut content_body)
+            .await?;
         self.fetch_link_previews(&mut content_body).await;
 
         let sender_certificate = self.sender_certificate().await?;
@@ -1534,7 +1549,8 @@ impl<S: Store> Manager<S, Registered> {
             .expect("Master key bytes to be of size 32.");
         let thread = Thread::Group(master_key_bytes);
 
-        self.restore_thread_timer(&thread, &mut content_body).await?;
+        self.restore_thread_timer(&thread, &mut content_body)
+            .await?;
         self.fetch_link_previews(&mut content_body).await;
         ensure_data_message_timestamp(&mut content_body, timestamp);
 
@@ -2417,6 +2433,25 @@ async fn save_unknown_group<S: Store>(
     Ok(())
 }
 
+fn prepare_group_change(
+    context: GroupContextV2,
+    saved_revision: Option<u32>,
+    local: &ServiceIds,
+    mut peers: Vec<ServiceId>,
+    timestamp: u64,
+) -> Option<(DataMessage, Vec<ServiceId>)> {
+    if saved_revision? < context.revision? {
+        return None;
+    }
+    peers.retain(|peer| *peer != local.aci() && *peer != local.pni());
+    let message = DataMessage {
+        group_v2: Some(context),
+        timestamp: Some(timestamp),
+        ..Default::default()
+    };
+    Some((message, peers))
+}
+
 async fn upsert_group<S: Store>(
     store: &S,
     groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
@@ -3128,4 +3163,44 @@ async fn register_pre_keys_kind<S: PreKeysStore>(
 
     trace!("registered pre keys");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local_ids() -> ServiceIds {
+        ServiceIds {
+            aci: Uuid::from_u128(1),
+            pni: Uuid::from_u128(2),
+        }
+    }
+
+    fn context() -> GroupContextV2 {
+        GroupContextV2 {
+            master_key: Some(vec![7; 32]),
+            revision: Some(3),
+            group_change: Some(vec![42]),
+        }
+    }
+
+    #[test]
+    fn group_change_requires_the_saved_revision() {
+        for saved in [None, Some(2)] {
+            assert!(prepare_group_change(context(), saved, &local_ids(), vec![], 10).is_none());
+        }
+    }
+
+    #[test]
+    fn group_change_excludes_local_identities_and_preserves_signed_change() {
+        let local = local_ids();
+        let peer = ServiceId::Aci(Aci::from(Uuid::from_u128(3)));
+        let invitee = ServiceId::Pni(Uuid::from_u128(4).into());
+        let peers = vec![local.aci().into(), peer, local.pni().into(), invitee];
+        let (message, recipients) =
+            prepare_group_change(context(), Some(3), &local, peers, 10).unwrap();
+        assert_eq!(recipients, vec![peer, invitee]);
+        assert_eq!(message.group_v2, Some(context()));
+        assert_eq!(message.timestamp, Some(10));
+    }
 }
